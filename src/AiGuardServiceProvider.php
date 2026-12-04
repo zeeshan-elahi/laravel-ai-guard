@@ -9,11 +9,15 @@ use Laravel\Ai\Events\PromptingAgent;
 use Laravel\Ai\Events\StreamingAgent;
 use Laravel\Ai\Events\ToolApprovalRequested;
 use Laravel\Ai\Events\ToolApprovalResolved;
+use Laravel\Ai\Events\ToolFailed;
+use Laravel\Ai\Events\ToolInvoked;
 use ZeeshanElahi\AiGuard\Audit\AuditLogger;
 use ZeeshanElahi\AiGuard\Console\GuardReportCommand;
 use ZeeshanElahi\AiGuard\Console\RedTeamCommand;
 use ZeeshanElahi\AiGuard\Listeners\GuardResumedToolCalls;
 use ZeeshanElahi\AiGuard\Listeners\RecordApprovalEvents;
+use ZeeshanElahi\AiGuard\Listeners\RedactResumedFailures;
+use ZeeshanElahi\AiGuard\Listeners\RememberResumedResults;
 use ZeeshanElahi\AiGuard\Listeners\TrackResumedRuns;
 use ZeeshanElahi\AiGuard\Listeners\TrackRuns;
 
@@ -54,5 +58,7 @@ class AiGuardServiceProvider extends ServiceProvider
 		Event::listen(PromptingAgent::class, [TrackResumedRuns::class, 'handle']);
 		Event::listen(StreamingAgent::class, [TrackResumedRuns::class, 'handle']);
 		Event::listen(InvokingTool::class, [GuardResumedToolCalls::class, 'handle']);
+		Event::listen(ToolFailed::class, [RedactResumedFailures::class, 'handle']);
+		Event::listen(ToolInvoked::class, [RememberResumedResults::class, 'handle']);
 	}
 }

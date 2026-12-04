@@ -2,17 +2,18 @@
 
 namespace ZeeshanElahi\AiGuard\Listeners;
 
-use Laravel\Ai\Contracts\Agent;
-use Laravel\Ai\Contracts\HasMiddleware;
 use Laravel\Ai\Events\InvokingTool;
-use Laravel\Ai\Tools\AgentTool;
 use Laravel\Ai\Tools\Request;
 use Laravel\Ai\Tools\ToolNameResolver;
+use ZeeshanElahi\AiGuard\AgentMiddleware;
 use ZeeshanElahi\AiGuard\Audit\AuditLogger;
 use ZeeshanElahi\AiGuard\Exceptions\ToolCallBlocked;
 use ZeeshanElahi\AiGuard\GuardContext;
+use Throwable;
 use ZeeshanElahi\AiGuard\Middleware\GuardTools;
-use ZeeshanElahi\AiGuard\Tools\GuardedTool;
+use ZeeshanElahi\AiGuard\Policy\PolicyDecision;
+use ZeeshanElahi\AiGuard\Policy\ToolPolicy;
+use ZeeshanElahi\AiGuard\Tools\Guarded;
 
 /**
  * Checks a tool call that resumes after a human approval. The SDK runs approved calls before
@@ -41,19 +42,24 @@ class GuardResumedToolCalls
 		$sharedContext->activate($context);
 
 		// Calls in later steps of the same run are wrapped by the middleware and checked there.
-		// Sub-agent tools are not guarded, on resume or otherwise.
-		if ($tool instanceof GuardedTool || $tool instanceof AgentTool) {
+		if ($tool instanceof Guarded) {
 			return;
 		}
 
-		$guardMiddleware = $this->guardMiddleware($event->agent);
+		$guards = AgentMiddleware::of($event->agent, GuardTools::class);
 
-		if ($guardMiddleware === null) {
+		if ($guards === []) {
 			return;
+		}
+
+		$isDelegated = $sharedContext->isDelegated($event->invocationId);
+
+		foreach ($guards as $guard) {
+			$guard->applyUserMessage($context, $isDelegated);
 		}
 
 		$name = ToolNameResolver::resolve($tool);
-		$policy = $guardMiddleware->policyFor($tool);
+		$policy = GuardTools::resolvePolicy($guards, $tool);
 		$payload = [
 			'arguments' => $event->arguments,
 			'invocation_id' => $event->invocationId,
@@ -61,8 +67,16 @@ class GuardResumedToolCalls
 		];
 
 		if ($policy !== null) {
-			$request = new Request($event->arguments);
-			$decision = $policy->evaluate($request, $context, $name);
+			try {
+				$request = new Request($event->arguments);
+				$declaredArguments = ToolPolicy::declaredArguments($tool);
+				$declaredKeys = ToolPolicy::declaredKeys($tool);
+				$decision = $policy->evaluate($request, $context, $name, $declaredArguments, $declaredKeys);
+			} catch (Throwable $exception) {
+				report($exception);
+
+				$decision = PolicyDecision::block('policy_error', 'The policy for this tool could not be checked.');
+			}
 
 			if (! $decision->allowed) {
 				$reason = (string) $decision->reason;
@@ -74,13 +88,13 @@ class GuardResumedToolCalls
 			$allowsUntrimmed = (config('ai-guard.approvals.untrimmed_results', 'block') === 'allow') ? true : false;
 
 			if ($hasReturnFields && ! $allowsUntrimmed) {
-				$reason = 'This tool may only return some of its fields, and its result cannot be trimmed after a human approval.';
+				$reason = 'This tool may only return some of its fields, and after a human approval its full result would be stored.';
 
 				$this->block($context, $name, 'return_fields_on_resume', $reason, $payload);
 			}
 
 			if ($hasReturnFields) {
-				$payload['warning'] = 'The result was not trimmed to the allowed fields, because the call resumed after a human approval.';
+				$payload['warning'] = 'The model reads only the allowed fields, but the full result is stored and returned to the app, because the call resumed after a human approval.';
 			}
 		}
 
@@ -98,24 +112,8 @@ class GuardResumedToolCalls
 
 		$blockedTemplate = (string) config('ai-guard.blocked_message');
 		$blockedMessage = str_replace(':reason', $reason, $blockedTemplate);
+		app(GuardContext::class)->rememberOwnMessage($blockedMessage);
 
 		throw new ToolCallBlocked($blockedMessage, $rule);
-	}
-
-	/**
-	 * The agent's first GuardTools middleware. It is the one that wraps the agent's tools on a
-	 * normal step, so its policies are the ones a resumed call must meet too.
-	 */
-	protected function guardMiddleware(Agent $agent): ?GuardTools
-	{
-		$middleware = $agent instanceof HasMiddleware ? $agent->middleware() : [];
-
-		foreach ($middleware as $entry) {
-			if ($entry instanceof GuardTools) {
-				return $entry;
-			}
-		}
-
-		return null;
 	}
 }

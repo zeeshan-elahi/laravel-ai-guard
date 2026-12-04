@@ -5,6 +5,7 @@ namespace ZeeshanElahi\AiGuard\Audit;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Throwable;
+use ZeeshanElahi\AiGuard\Output\OutputScanner;
 
 /**
  * Writes guard events to the audit table. Never throws: a logging failure is reported
@@ -32,6 +33,12 @@ class AuditLogger
 		}
 
 		try {
+			$reason = $reason !== null ? $this->withoutSecrets($reason) : null;
+
+			array_walk_recursive($payload, function (mixed &$value): void {
+				$value = is_string($value) ? $this->withoutSecrets($value) : $value;
+			});
+
 			DB::table(config('ai-guard.audit.table', 'ai_guard_events'))->insert([
 				'agent' => $agent,
 				'conversation_id' => $conversationId,
@@ -46,6 +53,13 @@ class AuditLogger
 		} catch (Throwable $exception) {
 			report($exception);
 		}
+	}
+
+	protected function withoutSecrets(string $text): string
+	{
+		[$redacted] = (new OutputScanner)->redactSecrets($text);
+
+		return $redacted;
 	}
 
 	/**

@@ -16,6 +16,9 @@ class RunState
 
 	public bool $resuming = false;
 
+	/** @var array<string, true> hashes of the results of calls that ran unwrapped on resume */
+	public array $resumedResults = [];
+
 	/**
 	 * @param  ArrayObject<string, int>  $toolCalls  runs per tool name, shared by repeated delegations to one agent
 	 */
@@ -25,4 +28,7 @@ class RunState
 		public ?string $agent = null,
 		public ArrayObject $toolCalls = new ArrayObject,
 	) {}
+
+	/** Whether streamed text is held back until checked, so nothing may stream around it. */
+	public bool $holdsStream = false;
 }

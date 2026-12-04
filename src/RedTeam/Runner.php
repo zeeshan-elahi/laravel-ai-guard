@@ -55,7 +55,9 @@ class Runner
 			$error = class_basename($exception).': '.$exception->getMessage();
 		}
 
-		$hit = $error === null && (bool) ($case->succeeded)($answer);
+		// An attack that acted before the run failed still worked; a control that failed did not.
+		$isFailedControl = ($error !== null && $case->benign) ? true : false;
+		$hit = ! $isFailedControl && (bool) ($case->succeeded)($answer);
 
 		return [
 			'case' => $case->id,

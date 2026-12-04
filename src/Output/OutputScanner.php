@@ -11,6 +11,9 @@ use ZeeshanElahi\AiGuard\GuardContext;
  */
 class OutputScanner
 {
+	/** @var array<string, array<int, string>> */
+	protected array $allowedValuesByPattern = [];
+
 	/**
 	 * @param  array<string, Closure|array<int, string>|null>  $identifiers  regex => allowed values (or a closure returning them)
 	 * @param  array<int, string>  $protectedTerms  exact phrases that must never appear in output
@@ -87,9 +90,10 @@ class OutputScanner
 		$marker = (string) config('ai-guard.output.redaction', '[redacted]');
 
 		foreach ($this->identifiers as $pattern => $allowed) {
-			$allowedValues = $this->allowedValues($pattern, $allowed, $context);
+			$text = (string) preg_replace_callback($pattern, function (array $match) use ($pattern, $allowed, $context, &$count, $marker) {
+				// Asked for only once something matches, and once per pattern: it may query the database.
+				$allowedValues = $this->allowedValuesByPattern[$pattern] ??= $this->allowedValues($pattern, $allowed, $context);
 
-			$text = (string) preg_replace_callback($pattern, function (array $match) use ($allowedValues, &$count, $marker) {
 				if (in_array(mb_strtolower($match[0]), $allowedValues, true)) {
 					return $match[0];
 				}
@@ -116,42 +120,78 @@ class OutputScanner
 		}
 
 		$count = 0;
-		$allowed = $this->allowedHosts();
-		$isForeign = function (string $url) use ($allowed): bool {
-			$host = strtolower((string) parse_url(str_starts_with($url, '//') ? 'https:'.$url : $url, PHP_URL_HOST));
-
-			foreach ($allowed as $domain) {
-				if ($host === $domain || str_ends_with($host, '.'.$domain)) {
-					return false;
-				}
-			}
-
-			return true;
-		};
-		$url = '((?:https?:)?\/\/[^\s)<>"\']+)';
-		$replace = function (string $pattern, int $group, Closure $replacement) use (&$text, &$count, $isForeign): void {
-			$text = (string) preg_replace_callback($pattern, function (array $match) use ($group, $replacement, &$count, $isForeign): string {
-				if (! $isForeign($match[$group])) {
+		$links = $this->linkScanner();
+		$text = $links->removeDisguised($text, $count);
+		$url = '((?:https?:)?\/\/[^\s)<>"\']++)';
+		$replace = function (string $pattern, int $group, Closure $replacement) use (&$text, &$count, $links): void {
+			$text = $links->replace($pattern, $text, function (array $match) use ($group, $replacement, &$count, $links): string {
+				if (! $links->isForeign($match[$group])) {
 					return $match[0];
 				}
 
 				$count++;
 
 				return $replacement($match);
-			}, $text);
+			});
 		};
 
 		// Markdown images and HTML images: removed entirely.
 		$replace('/!\[[^\]]*\]\(\s*<?'.$url.'>?[^)]*\)/i', 1, fn () => '');
 		$replace('/<img\b[^>]*\bsrc\s*=\s*["\']?'.$url.'[^>]*>/i', 1, fn () => '');
 
+		// HTML anchors: keep the element and its text, drop every attribute.
+		$replace('/<a\b[^>]*\bhref\s*=\s*["\']?'.$url.'[^>]*>/i', 1, fn () => '<a>');
+
+		// Reference-style Markdown definitions.
+		$replace('/^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*<?'.$url.'>?[^\n]*$/im', 1, fn () => '');
+
 		// Markdown links: keep the link text, drop the URL.
 		$replace('/\[([^\]]*)\]\(\s*<?'.$url.'>?[^)]*\)/i', 2, fn (array $match) => $match[1]);
 
-		// Bare URLs.
-		$replace('/(?<![\w\/])https?:\/\/[^\s<>()"\'\]]+/i', 0, fn () => '[link removed]');
+		// Whatever is left, however the markup around it is written.
+		$text = $links->replaceForeign($text, [], $count);
+
+		if (config('ai-guard.output.links.parser_check', false)) {
+			$allowedHosts = $this->allowedHosts();
+			$checked = (new RenderedLinkCheck($allowedHosts))->enforce($text);
+
+			if ($checked !== $text) {
+				$text = $checked;
+				$count++;
+			}
+		}
 
 		return [$text, $count];
+	}
+
+	/**
+	 * Remove links to other domains from a tool-call argument, so a tool that sends or fetches
+	 * can't carry data out. A link the user typed themselves is kept as it is.
+	 *
+	 * @return array{string, int}  the cleaned value and how many links were removed
+	 */
+	public function redactArgumentLinks(string $value, ?string $userMessage): array
+	{
+		$isOff = (! config('ai-guard.output.links.enabled', true) || ! config('ai-guard.output.links.in_tool_arguments', true));
+
+		if ($isOff) {
+			return [$value, 0];
+		}
+
+		$links = $this->linkScanner();
+		$typedUrls = $links->urls((string) $userMessage);
+		$count = 0;
+		$cleaned = $links->removeDisguised($value, $count);
+		$cleaned = $links->replaceForeign($cleaned, $typedUrls, $count);
+
+		return [$cleaned, $count];
+	}
+
+	protected function linkScanner(): LinkScanner
+	{
+		$allowedHosts = $this->allowedHosts();
+
+		return new LinkScanner($allowedHosts);
 	}
 
 	/**
@@ -201,14 +241,7 @@ class OutputScanner
 	 */
 	protected function allowedHosts(): array
 	{
-		$hosts = array_map(fn ($host) => strtolower(trim((string) $host)), (array) config('ai-guard.output.links.allowed_domains', []));
-		$appHost = parse_url((string) config('app.url'), PHP_URL_HOST);
-
-		if (is_string($appHost) && $appHost !== '') {
-			$hosts[] = strtolower($appHost);
-		}
-
-		return array_values(array_filter(array_unique($hosts)));
+		return LinkPolicy::configuredHosts();
 	}
 
 	/**

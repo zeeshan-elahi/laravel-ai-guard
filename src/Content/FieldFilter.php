@@ -9,6 +9,9 @@ namespace ZeeshanElahi\AiGuard\Content;
  */
 class FieldFilter
 {
+	/** The text laravel/ai's SimilaritySearch tool puts in front of its JSON. */
+	protected const KNOWN_PREFIXES = ["Relevant results found. They are listed below in order of relevance:\n\n"];
+
 	/**
 	 * @param  array<int, string>  $paths
 	 */
@@ -21,6 +24,13 @@ class FieldFilter
 		}
 
 		$removed = [];
+
+		// Any other text in front of the JSON has no field names to check, so it is dropped.
+		if ($prefix !== '' && ! in_array($prefix, self::KNOWN_PREFIXES, true)) {
+			$removed['(text before the JSON)'] = '(text before the JSON)';
+			$prefix = '';
+		}
+
 		$filtered = $this->apply($data, $this->tree($paths), '', $removed);
 		$json = json_encode($filtered, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
 

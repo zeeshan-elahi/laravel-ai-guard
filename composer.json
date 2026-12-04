@@ -15,7 +15,9 @@
 		"illuminate/contracts": "^12.0|^13.0",
 		"illuminate/database": "^12.0|^13.0",
 		"illuminate/support": "^12.0|^13.0",
-		"laravel/ai": "^1.4.2"
+		"laravel/ai": "^1.4.2",
+		"league/commonmark": "^2.8.1",
+		"symfony/html-sanitizer": "^7.4|^8.0"
 	},
 	"require-dev": {
 		"orchestra/testbench": "^10.0|^11.0",

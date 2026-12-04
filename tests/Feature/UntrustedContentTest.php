@@ -148,10 +148,10 @@ class UntrustedContentTest extends TestCase
 
 	public function test_text_followed_by_json_is_filtered(): void
 	{
-		$filtered = (new FieldFilter)->filter("Relevant results:\n\n".json_encode([['title' => 'Returns', 'author_email' => 'x@y.z']]), ['title']);
+		$filtered = (new FieldFilter)->filter("Relevant results found. They are listed below in order of relevance:\n\n".json_encode([['title' => 'Returns', 'author_email' => 'x@y.z']]), ['title']);
 
 		$this->assertTrue($filtered->structured);
-		$this->assertStringStartsWith('Relevant results:', $filtered->content);
+		$this->assertStringStartsWith('Relevant results found.', $filtered->content);
 		$this->assertStringContainsString('Returns', $filtered->content);
 		$this->assertStringNotContainsString('x@y.z', $filtered->content);
 	}

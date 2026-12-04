@@ -31,9 +31,13 @@ class GuardedApprovableTool extends GuardedTool implements Approvable
 		// A blocked call needs no reviewer: with no approval requested, the SDK calls handle(),
 		// which returns the blocked message and writes the single tool.blocked audit row.
 		if (config('ai-guard.enabled', true) && $this->policy !== null) {
-			$decision = $this->policy->evaluate($request, $this->context, $this->name());
+			$decision = $this->decide($request);
 
 			if (! $decision->allowed) {
+				// The SDK now runs this call without asking anyone, so it must not pass later.
+				$callKey = $this->callKey($request);
+				$this->blockedCalls[$callKey] = $decision;
+
 				return null;
 			}
 		}

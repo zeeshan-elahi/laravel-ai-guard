@@ -33,11 +33,22 @@ class TrackRuns
 			return $prompt->prompt;
 		}
 
+		$history = self::history($prompt);
+
+		return GuardContext::latestUserMessage($history);
+	}
+
+	/**
+	 * The history a resume continues from.
+	 *
+	 * @return array<int, mixed>
+	 */
+	public static function history(AgentPrompt $prompt): array
+	{
 		$agent = $prompt->agent;
 		$adHocMessages = $prompt->messages ?? [];
 		$conversationMessages = $agent instanceof Conversational ? $agent->messages() : [];
-		$history = [...$adHocMessages, ...$conversationMessages];
 
-		return GuardContext::latestUserMessage($history);
+		return [...$adHocMessages, ...$conversationMessages];
 	}
 }

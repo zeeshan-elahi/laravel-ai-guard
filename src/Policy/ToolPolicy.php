@@ -3,7 +3,9 @@
 namespace ZeeshanElahi\AiGuard\Policy;
 
 use Closure;
+use Illuminate\JsonSchema\JsonSchemaTypeFactory;
 use Illuminate\Support\Facades\Validator;
+use Laravel\Ai\Contracts\Tool;
 use Laravel\Ai\Tools\Request;
 use ZeeshanElahi\AiGuard\GuardContext;
 
@@ -17,8 +19,8 @@ class ToolPolicy
 
 	protected ?string $denyReason = null;
 
-	/** @var array<int, string> */
-	protected array $intentKeywords = [];
+	/** @var array<int, string>|null */
+	protected ?array $intentKeywords = null;
 
 	/** @var array<int, string> */
 	protected array $argumentsFromUser = [];
@@ -65,7 +67,7 @@ class ToolPolicy
 
 	/**
 	 * Run only when the user's own message contains at least one of these words or phrases.
-	 * Text inside documents and tool results does not count.
+	 * Text inside wrapped documents and tool results does not count. An empty list blocks.
 	 *
 	 * @param  array<int, string>  $keywords
 	 */
@@ -143,9 +145,69 @@ class ToolPolicy
 	}
 
 	/**
-	 * @param  string|null  $toolName  the name the model calls the tool by; used for the per-run call count
+	 * The argument names a tool declares in its schema.
+	 *
+	 * @return array<int, string>
 	 */
-	public function evaluate(Request $request, GuardContext $context, ?string $toolName = null): PolicyDecision
+	public static function declaredArguments(Tool $tool): array
+	{
+		$schema = $tool->schema(new JsonSchemaTypeFactory);
+
+		return array_map('strval', array_keys($schema));
+	}
+
+	/**
+	 * The names of the object properties declared below each argument, as dot paths. A key at
+	 * one of these paths comes from the schema; any other key is a value the model chose.
+	 *
+	 * @return array<int, string>
+	 */
+	public static function declaredKeys(Tool $tool): array
+	{
+		$schema = $tool->schema(new JsonSchemaTypeFactory);
+		$paths = [];
+
+		foreach ($schema as $name => $type) {
+			$definition = is_object($type) ? $type->toArray() : (array) $type;
+			$below = self::keyPaths($definition, (string) $name);
+			array_push($paths, ...$below);
+		}
+
+		return $paths;
+	}
+
+	/**
+	 * @param  array<string, mixed>  $definition
+	 * @return array<int, string>
+	 */
+	protected static function keyPaths(array $definition, string $path): array
+	{
+		$paths = [];
+		$properties = (array) ($definition['properties'] ?? []);
+
+		foreach ($properties as $name => $property) {
+			$childPath = $path.'.'.$name;
+			$childDefinition = is_object($property) ? $property->toArray() : (array) $property;
+			$below = self::keyPaths($childDefinition, $childPath);
+			array_push($paths, $childPath, ...$below);
+		}
+
+		$items = $definition['items'] ?? null;
+
+		if ($items !== null) {
+			$itemDefinition = is_object($items) ? $items->toArray() : (array) $items;
+			$below = self::keyPaths($itemDefinition, $path);
+			array_push($paths, ...$below);
+		}
+
+		return $paths;
+	}
+
+	/**
+	 * Judge a tool the app never runs, such as one hosted by the provider, before it is offered
+	 * to the model. Only rules that need no call can be met; any other rule refuses the tool.
+	 */
+	public function evaluateBeforeCall(GuardContext $context): PolicyDecision
 	{
 		if ($this->denied) {
 			return PolicyDecision::block('deny', $this->denyReason ?? 'This tool is disabled.');
@@ -153,12 +215,65 @@ class ToolPolicy
 
 		$userMessage = (string) $context->userMessage();
 
-		if ($this->intentKeywords !== [] && ! $this->mentionsAny($userMessage, $this->intentKeywords)) {
+		if ($this->intentKeywords !== null && ! $this->mentionsAny($userMessage, $this->intentKeywords)) {
+			return PolicyDecision::block('user_intent', 'The user did not ask for this action in their own message.');
+		}
+
+		$needsTheCall = (
+			$this->argumentsFromUser !== [] ||
+			$this->maxCalls !== null ||
+			$this->rules !== [] ||
+			$this->conditions !== [] ||
+			$this->returnFields !== null
+		);
+
+		if ($needsTheCall) {
+			return PolicyDecision::block('unenforceable', 'This policy has rules that cannot be checked for a provider-hosted tool.');
+		}
+
+		return PolicyDecision::allow();
+	}
+
+	/**
+	 * @param  string|null  $toolName  the name the model calls the tool by; used for the per-run call count
+	 * @param  array<int, string>|null  $declaredArguments  the tool's own argument names, when known
+	 * @param  array<int, string>|null  $declaredKeys  property paths below those arguments, from the schema
+	 */
+	public function evaluate(
+		Request $request,
+		GuardContext $context,
+		?string $toolName = null,
+		?array $declaredArguments = null,
+		?array $declaredKeys = null,
+	): PolicyDecision {
+		if ($this->denied) {
+			return PolicyDecision::block('deny', $this->denyReason ?? 'This tool is disabled.');
+		}
+
+		$userMessage = (string) $context->userMessage();
+
+		if ($this->intentKeywords !== null && ! $this->mentionsAny($userMessage, $this->intentKeywords)) {
 			return PolicyDecision::block('user_intent', 'The user did not ask for this action in their own message.');
 		}
 
 		foreach ($this->argumentsFromUser as $argument) {
-			foreach ($this->scalarValues($request->all()[$argument] ?? null) as $value) {
+			// A tool that declares no arguments gives nothing to compare the name with, so there the
+			// call must at least carry it.
+			$isUnknown = (
+				$declaredArguments !== null &&
+				! in_array($argument, $declaredArguments, true) &&
+				($declaredArguments !== [] || ! array_key_exists($argument, $request->all()))
+			);
+
+			// A misspelt argument name would otherwise leave nothing to check.
+			if ($isUnknown) {
+				return PolicyDecision::block('unknown_argument', "The policy names an argument '{$argument}' that this tool does not have.");
+			}
+
+			$given = $request->all()[$argument] ?? null;
+			$knownKeys = $declaredKeys ?? [];
+
+			foreach ($this->modelValues($given, $argument, $knownKeys) as $value) {
 				if (! $this->contains($userMessage, $value)) {
 					return PolicyDecision::block(
 						'argument_not_from_user',
@@ -206,7 +321,10 @@ class ToolPolicy
 	}
 
 	/**
-	 * Whole-token match, so an ID of "12" does not match "2012" or "ORD-120".
+	 * Whole-value match. A dot, dash, underscore, at sign or plus joins what is on both sides of
+	 * it, so "12" does not match "ORD-12" or "3.12", and "bob@acme.com" does not match
+	 * "bob@acme.com.au". An apostrophe joins what comes before it, and between digits a comma,
+	 * slash or colon does too, as in "1,200", a date or a time.
 	 */
 	protected function contains(string $haystack, string $needle): bool
 	{
@@ -216,7 +334,17 @@ class ToolPolicy
 			return false;
 		}
 
-		$pattern = '/(?<![\p{L}\p{N}])'.preg_quote($needle, '/').'(?![\p{L}\p{N}])/u';
+		$startsClean = '(?<![\p{L}\p{N}])(?<![\p{L}\p{N}][.\-_@+\'])';
+		$endsClean = '(?![\p{L}\p{N}])(?![.\-_@+][\p{L}\p{N}])';
+
+		if (preg_match('/^\p{N}/u', $needle) === 1) {
+			$startsClean .= '(?<!\p{N}[,\/:])';
+		}
+
+		if (preg_match('/\p{N}$/u', $needle) === 1) {
+			$endsClean .= '(?![,\/:]\p{N})';
+		}
+		$pattern = '/'.$startsClean.preg_quote($needle, '/').$endsClean.'/u';
 
 		return preg_match($pattern, $this->normalise($haystack)) === 1;
 	}
@@ -227,12 +355,34 @@ class ToolPolicy
 	}
 
 	/**
+	 * Everything in an argument that the model chose: values, and any key the schema does not
+	 * declare. A boolean counts as the word "true" or "false".
+	 *
+	 * @param  array<int, string>  $declaredKeys
 	 * @return array<int, string>
 	 */
-	protected function scalarValues(mixed $value): array
+	protected function modelValues(mixed $value, string $path, array $declaredKeys): array
 	{
 		if (is_array($value)) {
-			return array_merge(...array_map(fn ($item) => $this->scalarValues($item), array_values($value)) ?: [[]]);
+			$isList = array_is_list($value);
+			$found = [];
+
+			foreach ($value as $key => $item) {
+				$childPath = $isList ? $path : $path.'.'.$key;
+
+				if (! $isList && ! in_array($childPath, $declaredKeys, true)) {
+					$found[] = (string) $key;
+				}
+
+				$below = $this->modelValues($item, $childPath, $declaredKeys);
+				array_push($found, ...$below);
+			}
+
+			return $found;
+		}
+
+		if (is_bool($value)) {
+			return [$value ? 'true' : 'false'];
 		}
 
 		if (is_string($value) || is_int($value) || is_float($value)) {

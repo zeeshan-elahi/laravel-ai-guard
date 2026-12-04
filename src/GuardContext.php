@@ -6,6 +6,7 @@ use ArrayObject;
 use Laravel\Ai\Messages\Message;
 use Laravel\Ai\Messages\MessageRole;
 use Laravel\Ai\PendingStep;
+use ZeeshanElahi\AiGuard\Content\UntrustedContent;
 
 /**
  * State of the agent runs in one request or queued job. Every run has its own state; one of
@@ -31,6 +32,9 @@ class GuardContext
 
 	/** @var array<string, ArrayObject<string, int>> */
 	protected array $delegatedToolCalls = [];
+
+	/** @var array<string, true> */
+	protected array $ownMessages = [];
 
 	public function __construct()
 	{
@@ -66,6 +70,44 @@ class GuardContext
 			'userMessage' => $userMessage,
 			'delegatedAgent' => $agentClass,
 		];
+	}
+
+	/**
+	 * Remember text the guard itself put in place of a tool result, so it is not marked as
+	 * untrusted when it comes round again in the history.
+	 */
+	public function rememberOwnMessage(string $message): void
+	{
+		$this->ownMessages[$message] = true;
+	}
+
+	public function isOwnMessage(string $message): bool
+	{
+		return isset($this->ownMessages[$message]);
+	}
+
+	/**
+	 * Remember the result of a call that ran outside the guard when this run resumed.
+	 */
+	public function rememberResumedResult(string $result): void
+	{
+		$key = md5($result);
+		$this->run->resumedResults[$key] = true;
+	}
+
+	public function isResumedResult(string $result): bool
+	{
+		$key = md5($result);
+
+		return isset($this->run->resumedResults[$key]);
+	}
+
+	/**
+	 * Whether a run was prompted from inside another run.
+	 */
+	public function isDelegated(?string $invocationId): bool
+	{
+		return $invocationId !== null && ($this->lineage[$invocationId]['delegatedAgent'] ?? null) !== null;
 	}
 
 	/**
@@ -212,14 +254,29 @@ class GuardContext
 		$this->run->userMessage = $userMessage;
 	}
 
+	public function holdStream(): void
+	{
+		$this->run->holdsStream = true;
+	}
+
+	public function holdsStream(): bool
+	{
+		return $this->run->holdsStream;
+	}
+
 	public function invocationId(): ?string
 	{
 		return $this->run->invocationId;
 	}
 
+	/**
+	 * What the user wrote, without any document marked as untrusted inside it.
+	 */
 	public function userMessage(): ?string
 	{
-		return $this->run->userMessage;
+		$message = $this->run->userMessage;
+
+		return $message === null ? null : UntrustedContent::strip($message);
 	}
 
 	/**
