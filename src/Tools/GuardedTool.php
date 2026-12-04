@@ -49,6 +49,8 @@ class GuardedTool implements Tool
 
 	public function handle(Request $request): Stringable|string
 	{
+		app(GuardContext::class)->activate($this->context);
+
 		$name = $this->name();
 		$payload = ['arguments' => $request->all(), 'invocation_id' => $this->context->invocationId()];
 

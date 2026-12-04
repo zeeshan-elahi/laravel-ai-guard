@@ -29,12 +29,16 @@ class GuardResumedToolCalls
 
 	public function handle(InvokingTool $event): void
 	{
-		$context = app(GuardContext::class);
+		$sharedContext = app(GuardContext::class);
+		$context = $sharedContext->forInvocation($event->invocationId);
 		$tool = $event->tool;
 
-		if (! config('ai-guard.enabled', true) || ! $context->resuming($event->invocationId)) {
+		if (! config('ai-guard.enabled', true) || $context === null || ! $context->resuming($event->invocationId)) {
 			return;
 		}
+
+		// An earlier approved call may have prompted another agent.
+		$sharedContext->activate($context);
 
 		// Calls in later steps of the same run are wrapped by the middleware and checked there.
 		// Sub-agent tools are not guarded, on resume or otherwise.

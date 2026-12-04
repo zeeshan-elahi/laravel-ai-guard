@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+Security fix for agents that prompt other agents. Upgrade if a guarded agent uses sub-agents, or prompts an agent from inside a tool.
+
+- A sub-agent's `requiresUserIntent()` and `argumentsFromUserMessage()` rules checked the task written by the parent model, so planted text relayed into a task could satisfy them. They now check the user's own message.
+- A guarded sub-agent overwrote the parent's guard state: later parent tool calls could be checked against the task, the parent's `maxCallsPerRun()` counts started again, and its boundary tag changed. Each run now keeps its own state.
+- Behaviour change: a sub-agent can no longer act on a record the user never typed, and `maxCallsPerRun()` counts are shared by every delegation to the same agent class under one first run.
+
 ## 0.2.0
 
 - Tool calls that need human approval are checked by their policy before the pause. A call the policy blocks is no longer sent to a reviewer.

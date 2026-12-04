@@ -184,6 +184,14 @@ Tools that use the SDK's `requireApproval()` are guarded at both ends of the pau
 - A tool with `onlyReturnFields()` can't have its result trimmed on resume, so it is blocked there by default. Set `approvals.untrimmed_results` to `allow` to run it; the audit row then carries a warning.
 - The SDK only pauses a run it can resume: use a conversational agent, or pass history with `withMessages()` (an empty array is enough for the first turn).
 
+## Sub-agents
+
+Give each sub-agent its own `GuardTools` middleware. An agent prompted from inside another run, as a sub-agent or from one of your tools, is judged like this:
+
+- `requiresUserIntent()` and `argumentsFromUserMessage()` check the message of the user who started the first run, not the task the sub-agent was handed. A record the parent looked up itself, and the user never typed, is blocked.
+- `maxCallsPerRun()` counts are shared by every delegation to the same agent class under one first run.
+- If the guard can't tell what the user wrote, intent rules block.
+
 ## Limits
 
 Read these before you rely on the package.
@@ -195,7 +203,9 @@ Read these before you rely on the package.
 - Structured output (`$response->structured`) is not scanned.
 - Tool calls resumed after a human approval are checked against their policy, but their results are not wrapped in the untrusted-content tag, and `maxCallsPerRun()` counts start again on resume.
 - The resume check relies on the SDK dispatching `InvokingTool` before a resumed call and turning a listener exception into a failed tool result. The test suite pins this; recheck after upgrading `laravel/ai`.
-- Sub-agent tools (`AgentTool`) and provider-hosted tools are not wrapped, on resume or otherwise.
+- Sub-agent tools (`AgentTool`) and provider-hosted tools are not wrapped, on resume or otherwise: the parent's policies don't cover the delegation itself, and a sub-agent's answer reaches the parent without the untrusted-content tag.
+- A sub-agent's own tools are checked only if it has its own `GuardTools` middleware.
+- An agent queued from inside a tool, and run later by a queue worker, starts as a new run: the text it was queued with counts as its user message.
 - Identifier checks need your own pattern and allowed list.
 
 ## Testing

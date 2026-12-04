@@ -15,6 +15,7 @@ use ZeeshanElahi\AiGuard\Console\RedTeamCommand;
 use ZeeshanElahi\AiGuard\Listeners\GuardResumedToolCalls;
 use ZeeshanElahi\AiGuard\Listeners\RecordApprovalEvents;
 use ZeeshanElahi\AiGuard\Listeners\TrackResumedRuns;
+use ZeeshanElahi\AiGuard\Listeners\TrackRuns;
 
 class AiGuardServiceProvider extends ServiceProvider
 {
@@ -47,6 +48,9 @@ class AiGuardServiceProvider extends ServiceProvider
 
 		// StreamingAgent extends PromptingAgent, but Laravel matches listeners by class and
 		// interface only, so each event is registered on its own.
+		// TrackRuns comes first on each: a resumed run needs its origin recorded before it starts.
+		Event::listen(PromptingAgent::class, [TrackRuns::class, 'handle']);
+		Event::listen(StreamingAgent::class, [TrackRuns::class, 'handle']);
 		Event::listen(PromptingAgent::class, [TrackResumedRuns::class, 'handle']);
 		Event::listen(StreamingAgent::class, [TrackResumedRuns::class, 'handle']);
 		Event::listen(InvokingTool::class, [GuardResumedToolCalls::class, 'handle']);

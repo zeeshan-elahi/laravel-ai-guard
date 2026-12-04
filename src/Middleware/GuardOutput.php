@@ -44,6 +44,7 @@ class GuardOutput
 	{
 		$context = app(GuardContext::class);
 		$context->sync($step, $this->agent);
+		$context = $context->pinned();
 
 		$result = $next($step);
 

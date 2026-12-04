@@ -2,56 +2,108 @@
 
 namespace ZeeshanElahi\AiGuard;
 
+use ArrayObject;
 use Laravel\Ai\Messages\Message;
 use Laravel\Ai\Messages\MessageRole;
 use Laravel\Ai\PendingStep;
 
 /**
- * State for one agent invocation: the user's own message and how often each tool has run.
+ * State of the agent runs in one request or queued job. Every run has its own state; one of
+ * them is current, and the guarded tools of a run hold a view pinned to that run.
  *
  * Bound as a scoped singleton, so it resets between requests and queued jobs. The middleware
- * also resets it whenever a new invocation starts. A run that resumes after a human approval
+ * starts a new run when it sees a new invocation. A run that resumes after a human approval
  * is started before its first step, from the prompt event, and marked as resuming.
+ *
+ * A run prompted from inside another run (a sub-agent, or a tool that prompts an agent) takes
+ * its user message from the run that prompted it: the text it was prompted with was written by
+ * a model or by application code, so it can't stand in for what the user asked.
  */
 class GuardContext
 {
-	protected ?string $invocationId = null;
+	protected RunState $run;
 
-	protected ?string $userMessage = null;
+	/** @var array<string, RunState> */
+	protected array $runs = [];
 
-	protected ?string $agent = null;
+	/** @var array<string, array{rootId: string, userMessage: ?string, delegatedAgent: ?string}> */
+	protected array $lineage = [];
 
-	protected ?string $boundary = null;
+	/** @var array<string, ArrayObject<string, int>> */
+	protected array $delegatedToolCalls = [];
 
-	protected ?string $syncKey = null;
+	public function __construct()
+	{
+		$this->run = new RunState;
+	}
 
-	protected bool $resuming = false;
+	/**
+	 * Record where a prompted run comes from, before its first step.
+	 *
+	 * @param  string|null  $parentInvocationId  the run it was prompted from, if any
+	 * @param  string|null  $promptMessage  the user's message, used only for a run with no parent
+	 */
+	public function track(string $invocationId, ?string $parentInvocationId, ?string $promptMessage, string $agentClass): void
+	{
+		if ($parentInvocationId === null) {
+			$this->lineage[$invocationId] = [
+				'rootId' => $invocationId,
+				'userMessage' => $promptMessage,
+				'delegatedAgent' => null,
+			];
 
-	/** @var array<string, int> */
-	protected array $toolCalls = [];
+			return;
+		}
 
+		$parentRun = $this->runs[$parentInvocationId] ?? null;
+		$parentLineage = $this->lineage[$parentInvocationId] ?? null;
+
+		// A parent the guard has never seen leaves the message empty, so intent rules block.
+		$userMessage = $parentRun !== null ? $parentRun->userMessage : ($parentLineage['userMessage'] ?? null);
+
+		$this->lineage[$invocationId] = [
+			'rootId' => $parentLineage['rootId'] ?? $parentInvocationId,
+			'userMessage' => $userMessage,
+			'delegatedAgent' => $agentClass,
+		];
+	}
+
+	/**
+	 * Start the state of a run and make it current.
+	 */
 	public function begin(?string $invocationId, ?string $userMessage, ?string $agent = null): void
 	{
-		$this->invocationId = $invocationId;
-		$this->userMessage = $userMessage;
-		$this->agent = $agent;
-		$this->toolCalls = [];
-		$this->boundary = bin2hex(random_bytes(6));
-		$this->resuming = false;
+		$run = new RunState($invocationId, $userMessage, $agent);
+		$run->boundary = bin2hex(random_bytes(6));
+		$run->syncKey = $invocationId;
+
+		$lineage = $invocationId !== null ? ($this->lineage[$invocationId] ?? null) : null;
+		$delegatedAgent = $lineage['delegatedAgent'] ?? null;
+
+		if ($delegatedAgent !== null) {
+			// Call limits are shared by every delegation to the same agent under one first run,
+			// so delegating again does not hand out a fresh allowance.
+			$countKey = $lineage['rootId'].'|'.$delegatedAgent;
+			$run->userMessage = $lineage['userMessage'];
+			$run->toolCalls = $this->delegatedToolCalls[$countKey] ??= new ArrayObject;
+		}
+
+		if ($invocationId !== null) {
+			$this->runs[$invocationId] = $run;
+		}
+
+		$this->run = $run;
 	}
 
 	/**
 	 * Start a run that resumes after a human approval. The approved calls run before any step,
-	 * so the middleware has not seen this run yet.
+	 * so the middleware has not seen this run yet. Steps after the resume carry the same
+	 * invocation id, so the middleware keeps this run's boundary tag and call counts.
 	 */
 	public function beginResume(string $invocationId, ?string $userMessage, ?string $agent = null): void
 	{
 		$this->begin($invocationId, $userMessage, $agent);
-		$this->resuming = true;
-
-		// Steps after the resume carry the same invocation id, so the middleware treats them as
-		// this run and keeps its boundary tag and call counts instead of starting over.
-		$this->syncKey = $invocationId;
+		$this->run->resuming = true;
 	}
 
 	/**
@@ -59,12 +111,12 @@ class GuardContext
 	 */
 	public function resuming(?string $invocationId): bool
 	{
-		return $this->resuming && $invocationId !== null && $invocationId === $this->invocationId;
+		return $this->run->resuming && $invocationId !== null && $invocationId === $this->run->invocationId;
 	}
 
 	/**
-	 * Start a new invocation when this step belongs to one we have not seen. Safe to call from
-	 * several guard middlewares on the same step: only the first call starts the invocation.
+	 * Make the run of this step current, starting it when it is one we have not seen. Safe to call
+	 * from several guard middlewares on the same step: only the first call starts the run.
 	 */
 	public function sync(PendingStep $step, ?string $agent = null): void
 	{
@@ -74,14 +126,63 @@ class GuardContext
 		$messages = $step->messages;
 		$last = end($messages);
 		$key = $step->invocationId
-			?? ($step->isFirstStep() ? 'step:'.count($messages).':'.(is_object($last) ? spl_object_id($last) : md5(serialize($last))) : $this->syncKey);
+			?? ($step->isFirstStep() ? 'step:'.count($messages).':'.(is_object($last) ? spl_object_id($last) : md5(serialize($last))) : $this->run->syncKey);
 
-		if ($key !== $this->syncKey) {
-			$this->begin($step->invocationId, self::latestUserMessage($messages), $agent);
-			$this->syncKey = $key;
-		} elseif ($agent !== null && $this->agent === null) {
-			$this->agent = $agent;
+		if ($key !== $this->run->syncKey) {
+			// Only an invocation id is reliable enough to bring an earlier run back: a key built
+			// from a hand-built step's messages can repeat.
+			$knownRun = $step->invocationId !== null ? ($this->runs[$step->invocationId] ?? null) : null;
+
+			if ($knownRun !== null) {
+				$this->run = $knownRun;
+			} else {
+				$userMessage = self::latestUserMessage($messages);
+
+				$this->begin($step->invocationId, $userMessage, $agent);
+				$this->run->syncKey = $key;
+			}
 		}
+
+		if ($agent !== null && $this->run->agent === null) {
+			$this->run->agent = $agent;
+		}
+	}
+
+	/**
+	 * A view fixed on the current run. It keeps pointing at that run when another one becomes current.
+	 */
+	public function pinned(): self
+	{
+		$view = new self;
+		$view->run = $this->run;
+
+		return $view;
+	}
+
+	/**
+	 * A view of the run with this invocation id, or null when the guard has not started it.
+	 */
+	public function forInvocation(string $invocationId): ?self
+	{
+		$run = $this->runs[$invocationId] ?? null;
+
+		if ($run === null) {
+			return null;
+		}
+
+		$view = new self;
+		$view->run = $run;
+
+		return $view;
+	}
+
+	/**
+	 * Make the run behind a view current again, for code that reads the shared context while
+	 * that run's tool is running.
+	 */
+	public function activate(self $view): void
+	{
+		$this->run = $view->run;
 	}
 
 	/**
@@ -108,39 +209,39 @@ class GuardContext
 	 */
 	public function setUserMessage(?string $userMessage): void
 	{
-		$this->userMessage = $userMessage;
+		$this->run->userMessage = $userMessage;
 	}
 
 	public function invocationId(): ?string
 	{
-		return $this->invocationId;
+		return $this->run->invocationId;
 	}
 
 	public function userMessage(): ?string
 	{
-		return $this->userMessage;
+		return $this->run->userMessage;
 	}
 
 	/**
-	 * Random per invocation; names the tag that marks untrusted content.
+	 * Random per run; names the tag that marks untrusted content.
 	 */
 	public function boundary(): string
 	{
-		return $this->boundary ??= bin2hex(random_bytes(6));
+		return $this->run->boundary ??= bin2hex(random_bytes(6));
 	}
 
 	public function agent(): ?string
 	{
-		return $this->agent;
+		return $this->run->agent;
 	}
 
 	public function callsFor(string $tool): int
 	{
-		return $this->toolCalls[$tool] ?? 0;
+		return $this->run->toolCalls[$tool] ?? 0;
 	}
 
 	public function recordCall(string $tool): void
 	{
-		$this->toolCalls[$tool] = $this->callsFor($tool) + 1;
+		$this->run->toolCalls[$tool] = $this->callsFor($tool) + 1;
 	}
 }

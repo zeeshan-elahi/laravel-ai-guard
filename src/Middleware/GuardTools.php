@@ -47,6 +47,9 @@ class GuardTools
 
 		$context->sync($step, $this->agent);
 
+		// The tools stay tied to this step's run, even after another agent runs from inside one of them.
+		$context = $context->pinned();
+
 		$step = $step->withTools(array_map(fn ($tool) => $this->guard($tool, $context), $step->tools));
 
 		if ($step->tools !== [] && config('ai-guard.enabled', true) && config('ai-guard.untrusted.enabled', true)) {
